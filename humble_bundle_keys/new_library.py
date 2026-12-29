@@ -185,6 +185,7 @@ class NewLibraryScanner:
                          for month in self.previous.get("memberships", [])
                          if month.get("url", "").startswith(group_prefix))
         unique = {}
+        conflicts = set()
         checked = known_matches = 0
         stopped_early = False
         for number in range(1, max(1, total) + 1):
@@ -196,13 +197,19 @@ class NewLibraryScanner:
                 if not isinstance(item, dict) or not isinstance(item.get("id"), str):
                     raise ApiUnsupported("新版库存条目缺少标识。")
                 identity = item["id"]
+                checked += 1
                 if identity in unique:
-                    if unique[identity] != item:
-                        raise ApiUnsupported("官网分页中同一条目内容冲突；旧库存保留，请稍后重试。")
-                elif identity in known_ids:
+                    prior = unique[identity]
+                    if prior != item and (
+                        prior.get("itemType") != item.get("itemType")
+                        or item.get("itemType") == "entitlement-group"
+                        or rows_from_item(prior) != rows_from_item(item)
+                    ):
+                        conflicts.add(identity)
+                    continue
+                if identity in known_ids:
                     known_matches += 1
                 unique[identity] = item
-                checked += 1
             self.update(f"新版游戏库：已读取 {number} / {max(1, total)} 页。")
             if not self.full and known_matches >= 5 and number < total:
                 stopped_early = True
@@ -211,6 +218,8 @@ class NewLibraryScanner:
         if checked > upstream_total or (not stopped_early and checked != upstream_total):
             raise ApiUnsupported("新版库记录数与分页汇总不一致；旧库存保留。")
         duplicate_count = checked - len(unique)
+        for identity in conflicts:
+            del unique[identity]
         fresh = [row for item in unique.values() for row in rows_from_item(item)]
         warnings = ["Humble 官网正在迁移历史订单：新版扫描会保留旧库存，不自动删除缺失记录。"]
         if stopped_early:
@@ -230,9 +239,17 @@ class NewLibraryScanner:
             warnings.append(f"发现 {len(groups)} 个新版分组，可在「月包待选择 / 领取」"
                             "中打开并选择游戏、平台；扫描本身不领取。")
         if duplicate_count:
-            warnings.append(f"官网分页含 {duplicate_count} 条完全重复记录，已去重；"
-                            "保留所有旧库存，可稍后重扫核对迁移变动。")
-        self.publish({"rows": merge_rows(self.previous.get("rows", []), fresh),
+            warnings.append(f"官网分页出现 {duplicate_count} 条重复记录，已按条目标识去重。")
+        if conflicts:
+            warnings.append(f"其中 {len(conflicts)} 个条目的库存信息存在冲突，已跳过并保留旧记录。"
+                            "可稍后完整刷新核对。")
+            self.log("new_library_conflict", count=len(conflicts),
+                     reason="conflicting_library_items")
+        previous_rows = self.previous.get("rows", [])
+        # Keep conflicting records out of the legacy title-based matching fallback.
+        retained = [row for row in previous_rows if row.get("modern_item_id") in conflicts]
+        eligible = [row for row in previous_rows if row.get("modern_item_id") not in conflicts]
+        self.publish({"rows": merge_rows(eligible, fresh) + retained,
                       "memberships": memberships, "warnings": warnings,
                       "partial": True, "backend": "humble_next", "upstream_total": upstream_total,
                       "modern_library_ids": sorted(known_ids | unique.keys()),
