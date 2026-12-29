@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from humble_bundle_keys.api import ApiError, ApiUnsupported, _normalise_platform, normalise_key
+from humble_bundle_keys.log_export import redact
 from humble_bundle_keys.models import GameKey
 from humble_bundle_keys.site_session import (
     LIBRARY_URL,
@@ -117,6 +118,45 @@ def merge_rows(previous, fresh):
     return rows
 
 
+# Only emit fixed schema names. Response values and dynamic dictionary keys stay private.
+DIAGNOSTIC_FIELDS = frozenset({
+    "itemType", "title", "subTitle", "type", "contentId", "id", "entitlements", "keys",
+    "redemptionData", "keyFormatted", "redeemedAt", "redemptionExpiryDate", "expired",
+    "outOfStock", "giftStatus", "redeemable", "keyIntegrationId", "redemptionGroups",
+    "groupId", "options", "maxRedemptions", "downloads", "artwork", "image", "imageUrl",
+    "deliveryMethods", "releaseDate", "choiceDate", "preOrder", "productEntitlementId",
+    "unavailableBefore", "unavailableAfter", "externalOrderStatus", "customDisclaimer",
+    "customCtaUrl", "instructionsHtml", "redeemed", "eligible", "state",
+})
+
+
+def changed_fields(before, after):
+    """Report changed paths only, including nested Key fields without their values."""
+    paths = set()
+
+    def compare(left, right, path):
+        if left == right:
+            return
+        if isinstance(left, dict) and isinstance(right, dict):
+            for name in left.keys() | right.keys():
+                child = f"{path}.{name}" if path else name
+                if name not in DIAGNOSTIC_FIELDS:
+                    if name not in left or name not in right or left[name] != right[name]:
+                        paths.add(f"{path}.other" if path else "other")
+                elif name not in left or name not in right:
+                    paths.add(child)
+                else:
+                    compare(left[name], right[name], child)
+        elif isinstance(left, list) and isinstance(right, list) and len(left) == len(right):
+            for old, new in zip(left, right, strict=True):
+                compare(old, new, path + "[]")
+        else:
+            paths.add(path)
+
+    compare(before, after, "")
+    return ", ".join(sorted(paths))[:1500]
+
+
 class NewLibraryScanner:
     def __init__(self, context, publish, update, previous, account, log=None, *, full=True):
         self.context, self.publish, self.update = context, publish, update
@@ -185,32 +225,58 @@ class NewLibraryScanner:
                          for month in self.previous.get("memberships", [])
                          if month.get("url", "").startswith(group_prefix))
         unique = {}
+        conflicts = set()
+        first_pages = {}
         checked = known_matches = 0
         stopped_early = False
         for number in range(1, max(1, total) + 1):
             page = first if number == 1 else await self.query(number)
             pagination = page["pagination"]
             if pagination["totalDocs"] != upstream_total or pagination["totalPages"] != total:
+                self.log("new_library_pagination_changed", repeat_page=number,
+                         expected_total=upstream_total, observed_total=pagination["totalDocs"],
+                         expected_pages=total, observed_pages=pagination["totalPages"],
+                         full_refresh=self.full)
                 raise ApiError("扫描期间官网库存发生变化，请重新扫描；旧库存保留。")
             for item in page["results"]:
                 if not isinstance(item, dict) or not isinstance(item.get("id"), str):
                     raise ApiUnsupported("新版库存条目缺少标识。")
                 identity = item["id"]
+                checked += 1
                 if identity in unique:
-                    if unique[identity] != item:
-                        raise ApiUnsupported("官网分页中同一条目内容冲突；旧库存保留，请稍后重试。")
-                elif identity in known_ids:
+                    prior = unique[identity]
+                    reason = "identical"
+                    if prior != item:
+                        if (prior.get("itemType") != item.get("itemType")
+                                or item.get("itemType") == "entitlement-group"
+                                or rows_from_item(prior) != rows_from_item(item)):
+                            reason = "inventory_conflict"
+                            conflicts.add(identity)
+                        else:
+                            reason = "metadata_only"
+                    group = prior.get("itemType") == "entitlement-group"
+                    self.log("new_library_duplicate", first_page=first_pages[identity],
+                             repeat_page=number, full_refresh=self.full, reason=reason,
+                             game="" if group else redact(prior.get("title") or "")[:200],
+                             bundle=redact(prior.get("title" if group else "subTitle") or "")[:200],
+                             changed_fields=changed_fields(prior, item))
+                    continue
+                first_pages[identity] = number
+                if identity in known_ids:
                     known_matches += 1
                 unique[identity] = item
-                checked += 1
             self.update(f"新版游戏库：已读取 {number} / {max(1, total)} 页。")
             if not self.full and known_matches >= 5 and number < total:
                 stopped_early = True
                 break
 
         if checked > upstream_total or (not stopped_early and checked != upstream_total):
+            self.log("new_library_count_mismatch", count=checked, expected_total=upstream_total,
+                     full_refresh=self.full)
             raise ApiUnsupported("新版库记录数与分页汇总不一致；旧库存保留。")
         duplicate_count = checked - len(unique)
+        for identity in conflicts:
+            del unique[identity]
         fresh = [row for item in unique.values() for row in rows_from_item(item)]
         warnings = ["Humble 官网正在迁移历史订单：新版扫描会保留旧库存，不自动删除缺失记录。"]
         if stopped_early:
@@ -230,9 +296,17 @@ class NewLibraryScanner:
             warnings.append(f"发现 {len(groups)} 个新版分组，可在「月包待选择 / 领取」"
                             "中打开并选择游戏、平台；扫描本身不领取。")
         if duplicate_count:
-            warnings.append(f"官网分页含 {duplicate_count} 条完全重复记录，已去重；"
-                            "保留所有旧库存，可稍后重扫核对迁移变动。")
-        self.publish({"rows": merge_rows(self.previous.get("rows", []), fresh),
+            warnings.append(f"官网分页出现 {duplicate_count} 条重复记录，已按条目标识去重。")
+        if conflicts:
+            warnings.append(f"其中 {len(conflicts)} 个条目的库存信息存在冲突，已跳过并保留旧记录。"
+                            "可稍后完整刷新核对。")
+            self.log("new_library_conflict", count=len(conflicts),
+                     reason="conflicting_library_items")
+        previous_rows = self.previous.get("rows", [])
+        # Keep conflicting records out of the legacy title-based matching fallback.
+        retained = [row for row in previous_rows if row.get("modern_item_id") in conflicts]
+        eligible = [row for row in previous_rows if row.get("modern_item_id") not in conflicts]
+        self.publish({"rows": merge_rows(eligible, fresh) + retained,
                       "memberships": memberships, "warnings": warnings,
                       "partial": True, "backend": "humble_next", "upstream_total": upstream_total,
                       "modern_library_ids": sorted(known_ids | unique.keys()),

@@ -12,6 +12,8 @@ FIELDS = {
     "time", "event", "action", "operation_id", "phase", "bundle", "month", "game",
     "order_ref", "order_id", "error", "error_type", "reason", "source", "http_status",
     "redirected", "claimed", "key_exhausted", "count", "rows", "months", "warnings",
+    "first_page", "repeat_page", "changed_fields", "known_matches", "stopped_early",
+    "expected_total", "observed_total", "expected_pages", "observed_pages",
     "workers", "cards", "state", "succeeded", "failed", "skipped", "full_refresh",
 }
 SECRET_FIELDS = {

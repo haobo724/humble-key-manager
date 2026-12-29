@@ -1,18 +1,17 @@
 import asyncio
-import hashlib
 import json
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 
-from humble_bundle_keys.api import ApiUnsupported
 from humble_bundle_keys.auth import (
     AuthError,
     AuthOptions,
     _is_authenticated,
     get_authenticated_context,
 )
+from humble_bundle_keys.log_export import export_logs
 from humble_bundle_keys.new_library import (
     NewLibraryScanner,
     is_library_page_response,
@@ -109,32 +108,47 @@ def test_match_native_pagination_response_with_query_string():
     assert not is_library_page_response(response, 1)
 
 
-@pytest.mark.parametrize('conflict', [False, True])
-def test_scanner_reads_all_pages_before_publishing_and_handles_duplicates(conflict):
+@pytest.mark.parametrize("change", ["none", "display", "key"])
+def test_scanner_keeps_conflicting_entry_and_updates_other_games(change, tmp_path):
+    events = []
     published = []
+    previous = {"rows": rows_from_item(item()), "memberships": []}
     scanner = NewLibraryScanner(
-        None, published.append, lambda _: None, {'rows': [], 'memberships': []},
-        hashlib.sha256(b'fixture@example.test').hexdigest())
+        None, published.append, lambda _: None, previous, "account",
+        log=lambda event, **fields: events.append({"event": event, **fields}))
 
     async def query(page):
         value = item()
-        if conflict and page == 2:
-            value['title'] = 'Conflicting metadata'
-        return {'results': [value], 'success': True,
-                'pagination': {'page': page, 'totalPages': 2, 'totalDocs': 2}}
+        if change == "display":
+            value["artwork"] = "new image"
+        if change == "key":
+            value = item(key="DDDDD-EEEEE-FFFFF")
+        other = item("other", key="GGGGG-HHHHH-IIIII")
+        other["title"] = "Another game"
+        return {"results": [value, other],
+                "pagination": {"page": page, "totalPages": 2, "totalDocs": 3}}
 
     async def first():
-        return await query(1)
+        return {"results": [item()], "pagination": {"page": 1, "totalPages": 2, "totalDocs": 3}}
 
     scanner.open_library, scanner.query = first, query
-    if conflict:
-        with pytest.raises(ApiUnsupported):
-            asyncio.run(scanner.run())
-        assert not published
-    else:
-        asyncio.run(scanner.run())
-        assert len(published[0]['rows']) == 1
-        assert published[0]['partial'] and any('重复' in x for x in published[0]['warnings'])
+    asyncio.run(scanner.run())
+    saved = published[0]
+    assert len(saved["rows"]) == 2
+    assert {row["key"] for row in saved["rows"]} == {"AAAAA-BBBBB-CCCCC", "GGGGG-HHHHH-IIIII"}
+    assert any("冲突" in warning for warning in saved["warnings"]) == (change == "key")
+    assert any("重复" in warning for warning in saved["warnings"])
+    detail = export_logs(tmp_path, events)["events"][0]
+    assert detail["event"] == "new_library_duplicate"
+    assert (detail["first_page"], detail["repeat_page"]) == (1, 2)
+    assert detail["game"] == "Fixture Game" and detail["bundle"] == "Fixture Bundle"
+    assert detail["reason"] == {"none": "identical", "display": "metadata_only",
+                                "key": "inventory_conflict"}[change]
+    assert detail["changed_fields"] == {
+        "none": "", "display": "artwork", "key": "entitlements.keys[].redemptionData.keyFormatted",
+    }[change]
+    assert "AAAAA" not in repr(events) and "DDDDD" not in repr(events)
+
 
 
 @pytest.mark.parametrize("full", [False, True])
