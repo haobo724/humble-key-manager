@@ -11,6 +11,7 @@ from humble_bundle_keys.auth import (
     _is_authenticated,
     get_authenticated_context,
 )
+from humble_bundle_keys.log_export import export_logs
 from humble_bundle_keys.new_library import (
     NewLibraryScanner,
     is_library_page_response,
@@ -108,10 +109,13 @@ def test_match_native_pagination_response_with_query_string():
 
 
 @pytest.mark.parametrize("change", ["none", "display", "key"])
-def test_scanner_keeps_conflicting_entry_and_updates_other_games(change):
+def test_scanner_keeps_conflicting_entry_and_updates_other_games(change, tmp_path):
+    events = []
     published = []
     previous = {"rows": rows_from_item(item()), "memberships": []}
-    scanner = NewLibraryScanner(None, published.append, lambda _: None, previous, "account")
+    scanner = NewLibraryScanner(
+        None, published.append, lambda _: None, previous, "account",
+        log=lambda event, **fields: events.append({"event": event, **fields}))
 
     async def query(page):
         value = item()
@@ -134,6 +138,17 @@ def test_scanner_keeps_conflicting_entry_and_updates_other_games(change):
     assert {row["key"] for row in saved["rows"]} == {"AAAAA-BBBBB-CCCCC", "GGGGG-HHHHH-IIIII"}
     assert any("冲突" in warning for warning in saved["warnings"]) == (change == "key")
     assert any("重复" in warning for warning in saved["warnings"])
+    detail = export_logs(tmp_path, events)["events"][0]
+    assert detail["event"] == "new_library_duplicate"
+    assert (detail["first_page"], detail["repeat_page"]) == (1, 2)
+    assert detail["game"] == "Fixture Game" and detail["bundle"] == "Fixture Bundle"
+    assert detail["reason"] == {"none": "identical", "display": "metadata_only",
+                                "key": "inventory_conflict"}[change]
+    assert detail["changed_fields"] == {
+        "none": "", "display": "artwork", "key": "entitlements.keys[].redemptionData.keyFormatted",
+    }[change]
+    assert "AAAAA" not in repr(events) and "DDDDD" not in repr(events)
+
 
 
 @pytest.mark.parametrize("full", [False, True])
